@@ -1,5 +1,12 @@
 import { db } from './firebase.js';
 import { loadActiveOffers, saveOfferSale } from './offer-sale.js';
+import {
+  clearSaleAttempt,
+  findDuplicateSubscriptionNames,
+  loadOrCreateSaleAttempt,
+  markSaleAttemptStarted,
+  runIdempotentSaleTransaction
+} from './mobile-sales-helpers.mjs';
 import { collection, doc, getDocs, query, where, Timestamp, runTransaction, limit, orderBy } from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js';
 
 const $=id=>document.getElementById(id), money=n=>new Intl.NumberFormat('ar-EG',{maximumFractionDigits:2}).format(Number(n)||0);
@@ -21,11 +28,252 @@ async function loadOffers(){const select=$('offer-select');select.innerHTML='<op
 function mapDbType(label){return label.startsWith('اشتراك ')?label.slice('اشتراك '.length):label;}
 function normalizePhone(value){let digits=String(value||'').replace(/\D/g,'');if(digits.startsWith('20')&&digits.length>=12)digits=`0${digits.slice(-10)}`;return digits;}
 async function fetchInvoiceNumber(){const readLatest=(name,field)=>getDocs(query(collection(db,name),orderBy(field,'desc'),limit(1)));const [invoices,portal,vip]=await Promise.all([readLatest('invoices','num'),readLatest('studentRegistrations','invoiceNumber'),readLatest('vipRegistrations','invoiceNumber').catch(()=>({docs:[]}))]);const nums=[...invoices.docs.map(x=>Number(x.data().num)||0),...portal.docs.map(x=>Number(x.data().invoiceNumber)||0),...vip.docs.map(x=>Number(x.data().invoiceNumber)||0)];nextInvoiceNumber=Math.max(0,...nums)+1;$('invoice-number').textContent=String(nextInvoiceNumber);}
-async function checkDuplicateSubscriptions(studentPhone,items){if(!studentPhone)return;const [invoices,portal,vip]=await Promise.all(['invoices','studentRegistrations','vipRegistrations'].map(name=>getDocs(query(collection(db,name),where('phone','==',studentPhone))).catch(()=>({docs:[]}))));const ids=new Map(items.filter(x=>x.id&&!x.isOnlineCard).map(x=>[x.id,x.name]));const duplicates=[];for(const snap of [...invoices,...portal,...vip])for(const d of snap.docs){const data=d.data(),existing=data.items||data.selectedSubscriptions||data.subscriptions||data.selectedItems||[];for(const item of existing)if(ids.has(item.id||item.subscriptionId))duplicates.push(ids.get(item.id||item.subscriptionId));}if(duplicates.length)throw new Error(`الطالب مشترك بالفعل في: ${[...new Set(duplicates)].join('، ')}`);}
+async function checkDuplicateSubscriptions(studentPhone,items){if(!studentPhone)return;const snapshots=await Promise.all(['invoices','studentRegistrations','vipRegistrations'].map(name=>getDocs(query(collection(db,name),where('phone','==',studentPhone))).catch(()=>({docs:[]}))));const duplicates=findDuplicateSubscriptionNames(snapshots,items);if(duplicates.length)throw new Error(`الطالب مشترك بالفعل في: ${duplicates.join('، ')}`);}
 function invoiceReceipt(data){return `<h3>LOOK CASHIER</h3><p class="receipt-meta">فاتورة رقم ${data.num}<br>${new Date().toLocaleString('ar-EG')}</p><div class="receipt-row"><span>الطالب</span><b>${h(data.student||'—')}</b></div><div class="receipt-row"><span>الفرقة</span><b>${h(data.grade)}</b></div>${data.items.map(x=>`<div class="receipt-row"><span>${h(x.name)}</span><b>${money(x.price)} ج</b></div>`).join('')}<div class="receipt-row"><span>الدفع</span><b>${h(data.payment)}</b></div><div class="receipt-row receipt-total"><span>الإجمالي</span><b>${money(data.total??data.amountCollected??data.items.reduce((s,x)=>s+x.price,0))} جنيه</b></div><p class="receipt-footer">شكرًا لثقتكم</p>`;}
 function showReceipt(data){lastReceipt=data;$('invoice-preview').innerHTML=invoiceReceipt(data);$('invoice-dialog').showModal();}
-async function saveSale(event){event.preventDefault();if(saving)return;const student=$('student').value.trim(),phone=$('phone').value.trim(),grade=selectedGrade,studyType=$('study-type').value,payment=$('payment').value,selected=[...selectedItems.values()];if(!grade||!studyType)return alert('اختار الفرقة ونوع الدراسة.');if(!student)return alert('اكتب اسم الطالب.');if(selectedOffer){if(!phone||normalizePhone(phone).length<10)return alert('اكتب رقم هاتف صحيح للعرض.');if(!['نقدي','فودافون كاش'].includes(payment))return alert('العروض تقبل الدفع النقدي أو فودافون كاش حسب نظام الكاشير.');}else if(!selected.length)return alert('اختار اشتراكًا واحدًا على الأقل.');const hasSubscriber=selected.some(x=>!['محاضرات فردية','ملازم فردية'].includes(x.subType));if(hasSubscriber&&!canCreateSubscriberInvoice())return alert('حسابك لا يملك صلاحية إنشاء فواتير الطلاب المشتركين.');const baseTotal=selectedOffer?Number(selectedOffer.price)||0:selected.reduce((s,x)=>s+x.price,0);const total=bookletSelectionMode&&activeType==='اشتراك ملازم'?Number($('booklet-price').value||0):baseTotal;if(bookletSelectionMode&&activeType==='اشتراك ملازم'&&(!String($('booklet-price').value||'').trim()||!Number.isFinite(total)||total<0))return alert('اكتب سعر إجمالي صحيح لاشتراك الملازم.');let installment=null;if(payment==='تقسيط'){const t=Number($('installment-total').value),paid=Number($('installment-paid').value);if(!t||paid>t)return alert('راجع إجمالي التقسيط والمبلغ المدفوع.');installment={total:String(t),paid:String(paid),remaining:String(Math.max(0,t-paid))};}
-  saving=true;const submit=$('sale-form').querySelector('[type="submit"]');submit.disabled=true;$('sale-status').textContent='جارٍ حفظ الفاتورة…';try{await fetchInvoiceNumber();if(selectedOffer){const requestId=doc(collection(db,'invoices')).id,phoneKey=normalizePhone(phone),result=await saveOfferSale({requestId,invoiceNumber:nextInvoiceNumber,offer:selectedOffer,student,phone,phoneKey,grade,studyType,payment,recipient:currentProfile.username||currentProfile.name||auth.currentUser.email,employeeId:currentProfile.id});showReceipt({...result.courseInvoice,student,grade,items:[{name:selectedOffer.course.name,price:0},{name:selectedOffer.booklet.name,price:selectedOffer.price}],payment,amountCollected:selectedOffer.price});}else{await checkDuplicateSubscriptions(phone,selected);const grouped=new Map();for(const item of selected){const label=item.subType;if(!grouped.has(label))grouped.set(label,[]);grouped.get(label).push(item);}const invoiceRefs=[];let offset=0;for(const[label,items]of grouped){const dbType=mapDbType(label),individual=['محاضرات فردية','ملازم فردية'].includes(label),ref=doc(collection(db,'invoices'));const invoiceItems=items.map(x=>({id:x.id,name:x.name,type:x.type||dbType,price:Number(x.price)||0,...(x.isOnlineCard?{isOnlineCard:true,stock:x.stock}:{}),...(x.linkedSubscription?{linkedSubscription:x.linkedSubscription}:{})}));if(bookletSelectionMode&&label==='اشتراك ملازم'){const cents=Math.round(total*100),base=invoiceItems.reduce((s,x)=>s+Math.max(0,Number(x.price)||0),0);let assigned=0;invoiceItems.forEach((item,index)=>{const part=index===invoiceItems.length-1?cents-assigned:base>0?Math.floor(cents*Math.max(0,Number(item.price)||0)/base):Math.floor(cents/invoiceItems.length);assigned+=part;item.price=part/100;});}const amount=invoiceItems.reduce((s,x)=>s+x.price,0);const data={grade,studyType,subType:dbType,items:invoiceItems,payment,notes:$('notes').value.trim(),date:Timestamp.now(),recipient:currentProfile.username||currentProfile.name||auth.currentUser.email,installment:payment==='تقسيط'?{...installment,total:String(total),paid:installment.paid,remaining:String(Math.max(0,total-Number(installment.paid)))}:null,isVodafone:payment==='فودافون كاش',isCustomBookletSubscription:bookletSelectionMode&&label==='اشتراك ملازم',...(bookletSelectionMode&&label==='اشتراك ملازم'?{subscriptionAmount:total}:{}),num:nextInvoiceNumber+offset,centerInfo:{name:localStorage.getItem('centerName')||'اسم السنتر',address:localStorage.getItem('centerAddress')||'',phone1:localStorage.getItem('centerPhone1')||'',phone2:localStorage.getItem('centerPhone2')||'',phone3:localStorage.getItem('centerPhone3')||'',logo:localStorage.getItem('logoSrc')||''},linkedSubTypes:[...grouped.keys()].filter(x=>x!==label).map(mapDbType),...(individual?{student:'',phone:''}:{student,phone}),indivNotes:label.includes('ملازم')?invoiceItems.map(x=>({name:x.name,delivered:false,price:x.price,noteId:x.id})):[]};offset++;invoiceRefs.push({ref,data});}await runTransaction(db,async tx=>{const subscriptionIds=[...new Set(selected.filter(x=>x.id&&!x.isOnlineCard).map(x=>x.id))],subscriptionSnaps=await Promise.all(subscriptionIds.map(id=>tx.get(doc(db,'subscriptions',id))));if(subscriptionSnaps.some(s=>!s.exists()))throw new Error('أحد الاشتراكات لم يعد منشورًا. حدّث الاختيارات وحاول مجددًا.');const cardCounts=new Map();for(const item of selected.filter(x=>x.isOnlineCard))cardCounts.set(item.id,(cardCounts.get(item.id)||0)+1);const cardRefs=[...cardCounts.keys()].map(id=>doc(db,'onlineCards',id)),cardSnaps=await Promise.all(cardRefs.map(ref=>tx.get(ref)));cardSnaps.forEach(snap=>{if(!snap.exists())throw new Error('إحدى الكروت غير موجودة.');const stock=Number(snap.data().stock)||0,count=cardCounts.get(snap.id)||0;if(stock<count)throw new Error('المخزون غير كافٍ للكارت '+(snap.data().name||snap.id));tx.update(doc(db,'onlineCards',snap.id),{stock:stock-count});});for(const{ref,data}of invoiceRefs)tx.set(ref,data);});nextInvoiceNumber+=invoiceRefs.length;$('invoice-number').textContent=String(nextInvoiceNumber);showReceipt({...invoiceRefs[0].data,student,items:selected,total});}$('sale-status').textContent='';$('sale-form').reset();selectedGrade='';activeType='';bookletSelectionMode=false;$('booklet-tools').classList.add('hidden');$('booklet-price-wrap').classList.add('hidden');selectedOffer=null;selectedItems.clear();$('grade-options').querySelectorAll('button').forEach(x=>x.classList.remove('selected'));$('type-options').querySelectorAll('button').forEach(x=>x.classList.remove('selected'));$('catalog').innerHTML='<p class="muted">اختر الفرقة ونوع الاشتراك لعرض الاختيارات.</p>';$('selected-items').replaceChildren();drawSelected();}catch(error){console.error(error);$('sale-status').textContent=error.message||'تعذر حفظ الفاتورة.';}finally{saving=false;submit.disabled=false;}}
+async function saveSale(event) {
+  event.preventDefault();
+  if (saving) return;
+
+  const student = $('student').value.trim();
+  const phone = $('phone').value.trim();
+  const grade = selectedGrade;
+  const studyType = $('study-type').value;
+  const payment = $('payment').value;
+  const selected = [...selectedItems.values()];
+  if (!grade || !studyType) return alert('اختار الفرقة ونوع الدراسة.');
+  if (!student) return alert('اكتب اسم الطالب.');
+  if (selectedOffer) {
+    if (!phone || normalizePhone(phone).length < 10) return alert('اكتب رقم هاتف صحيح للعرض.');
+    if (!['نقدي', 'فودافون كاش'].includes(payment)) return alert('العروض تقبل الدفع النقدي أو فودافون كاش حسب نظام الكاشير.');
+  } else if (!selected.length) {
+    return alert('اختار اشتراكًا واحدًا على الأقل.');
+  }
+
+  const hasSubscriber = selected.some(item => !['محاضرات فردية', 'ملازم فردية'].includes(item.subType));
+  if (hasSubscriber && !canCreateSubscriberInvoice()) return alert('حسابك لا يملك صلاحية إنشاء فواتير الطلاب المشتركين.');
+
+  const baseTotal = selectedOffer ? Number(selectedOffer.price) || 0 : selected.reduce((sum, item) => sum + item.price, 0);
+  const total = bookletSelectionMode && activeType === 'اشتراك ملازم'
+    ? Number($('booklet-price').value || 0)
+    : baseTotal;
+  if (bookletSelectionMode && activeType === 'اشتراك ملازم' &&
+      (!String($('booklet-price').value || '').trim() || !Number.isFinite(total) || total < 0)) {
+    return alert('اكتب سعر إجمالي صحيح لاشتراك الملازم.');
+  }
+
+  let installment = null;
+  if (payment === 'تقسيط') {
+    const installmentTotal = Number($('installment-total').value);
+    const paid = Number($('installment-paid').value);
+    if (!installmentTotal || paid > installmentTotal) return alert('راجع إجمالي التقسيط والمبلغ المدفوع.');
+    installment = {
+      total: String(installmentTotal),
+      paid: String(paid),
+      remaining: String(Math.max(0, installmentTotal - paid))
+    };
+  }
+
+  const notes = $('notes').value.trim();
+  const fingerprint = JSON.stringify({
+    student,
+    phone,
+    grade,
+    studyType,
+    payment,
+    selectedOffer: selectedOffer?.id || null,
+    items: selected.map(item => ({
+      id: item.id,
+      subType: item.subType,
+      price: item.price,
+      isOnlineCard: Boolean(item.isOnlineCard),
+      linkedSubscription: item.linkedSubscription || ''
+    })),
+    bookletSelectionMode,
+    total,
+    installment,
+    notes,
+    employeeId: currentProfile.id
+  });
+
+  saving = true;
+  const submit = $('sale-form').querySelector('[type="submit"]');
+  submit.disabled = true;
+  $('sale-status').textContent = 'جارٍ حفظ الفاتورة…';
+  try {
+    const attempt = await loadOrCreateSaleAttempt(fingerprint, {
+      storage: sessionStorage,
+      createId: () => doc(collection(db, 'invoices')).id
+    });
+    await fetchInvoiceNumber();
+
+    if (selectedOffer) {
+      const phoneKey = normalizePhone(phone);
+      const result = await saveOfferSale({
+        requestId: attempt.id,
+        invoiceNumber: nextInvoiceNumber,
+        offer: selectedOffer,
+        student,
+        phone,
+        phoneKey,
+        grade,
+        studyType,
+        payment,
+        recipient: currentProfile.username || currentProfile.name || auth.currentUser.email,
+        employeeId: currentProfile.id
+      });
+      showReceipt({
+        ...result.courseInvoice,
+        student,
+        grade,
+        items: [{ name: selectedOffer.course.name, price: 0 }, { name: selectedOffer.booklet.name, price: selectedOffer.price }],
+        payment,
+        amountCollected: selectedOffer.price
+      });
+    } else {
+      if (!attempt.started) {
+        try {
+          await checkDuplicateSubscriptions(phone, selected);
+        } catch (error) {
+          clearSaleAttempt(attempt, sessionStorage);
+          throw error;
+        }
+        markSaleAttemptStarted(attempt, sessionStorage);
+      }
+
+      const grouped = new Map();
+      for (const item of selected) {
+        const label = item.subType;
+        if (!grouped.has(label)) grouped.set(label, []);
+        grouped.get(label).push(item);
+      }
+
+      const invoiceRefs = [];
+      let offset = 0;
+      for (const [label, items] of grouped) {
+        const dbType = mapDbType(label);
+        const individual = ['محاضرات فردية', 'ملازم فردية'].includes(label);
+        const ref = doc(db, 'invoices', `${attempt.id}-${offset}`);
+        const invoiceItems = items.map(item => ({
+          id: item.id,
+          name: item.name,
+          type: item.type || dbType,
+          price: Number(item.price) || 0,
+          ...(item.isOnlineCard ? { isOnlineCard: true, stock: item.stock } : {}),
+          ...(item.linkedSubscription ? { linkedSubscription: item.linkedSubscription } : {})
+        }));
+
+        if (bookletSelectionMode && label === 'اشتراك ملازم') {
+          const cents = Math.round(total * 100);
+          const base = invoiceItems.reduce((sum, item) => sum + Math.max(0, Number(item.price) || 0), 0);
+          let assigned = 0;
+          invoiceItems.forEach((item, index) => {
+            const part = index === invoiceItems.length - 1
+              ? cents - assigned
+              : base > 0
+                ? Math.floor(cents * Math.max(0, Number(item.price) || 0) / base)
+                : Math.floor(cents / invoiceItems.length);
+            assigned += part;
+            item.price = part / 100;
+          });
+        }
+
+        const data = {
+          grade,
+          studyType,
+          subType: dbType,
+          items: invoiceItems,
+          payment,
+          notes,
+          date: Timestamp.now(),
+          recipient: currentProfile.username || currentProfile.name || auth.currentUser.email,
+          installment: payment === 'تقسيط'
+            ? { ...installment, total: String(total), remaining: String(Math.max(0, total - Number(installment.paid))) }
+            : null,
+          isVodafone: payment === 'فودافون كاش',
+          isCustomBookletSubscription: bookletSelectionMode && label === 'اشتراك ملازم',
+          ...(bookletSelectionMode && label === 'اشتراك ملازم' ? { subscriptionAmount: total } : {}),
+          num: nextInvoiceNumber + offset,
+          saleRequestId: attempt.id,
+          centerInfo: {
+            name: localStorage.getItem('centerName') || 'اسم السنتر',
+            address: localStorage.getItem('centerAddress') || '',
+            phone1: localStorage.getItem('centerPhone1') || '',
+            phone2: localStorage.getItem('centerPhone2') || '',
+            phone3: localStorage.getItem('centerPhone3') || '',
+            logo: localStorage.getItem('logoSrc') || ''
+          },
+          linkedSubTypes: [...grouped.keys()].filter(type => type !== label).map(mapDbType),
+          ...(individual ? { student: '', phone: '' } : { student, phone }),
+          indivNotes: label.includes('ملازم')
+            ? invoiceItems.map(item => ({ name: item.name, delivered: false, price: item.price, noteId: item.id }))
+            : []
+        };
+        offset++;
+        invoiceRefs.push({ ref, data });
+      }
+
+      const saved = await runIdempotentSaleTransaction({
+        db,
+        runTransaction,
+        invoiceRefs,
+        requestId: attempt.id,
+        writeNewSale: async transaction => {
+          const subscriptionIds = [...new Set(selected.filter(item => item.id && !item.isOnlineCard).map(item => item.id))];
+          const subscriptionSnapshots = await Promise.all(subscriptionIds.map(id => transaction.get(doc(db, 'subscriptions', id))));
+          if (subscriptionSnapshots.some(snapshot => !snapshot.exists())) {
+            throw new Error('أحد الاشتراكات لم يعد منشورًا. حدّث الاختيارات وحاول مجددًا.');
+          }
+
+          const cardCounts = new Map();
+          for (const item of selected.filter(item => item.isOnlineCard)) {
+            cardCounts.set(item.id, (cardCounts.get(item.id) || 0) + 1);
+          }
+          const cardRefs = [...cardCounts.keys()].map(id => doc(db, 'onlineCards', id));
+          const cardSnapshots = await Promise.all(cardRefs.map(ref => transaction.get(ref)));
+          cardSnapshots.forEach(snapshot => {
+            if (!snapshot.exists()) throw new Error('إحدى الكروت غير موجودة.');
+            const stock = Number(snapshot.data().stock) || 0;
+            const count = cardCounts.get(snapshot.id) || 0;
+            if (stock < count) throw new Error('المخزون غير كافٍ للكارت ' + (snapshot.data().name || snapshot.id));
+            transaction.update(doc(db, 'onlineCards', snapshot.id), { stock: stock - count });
+          });
+
+          for (const { ref, data } of invoiceRefs) transaction.set(ref, data);
+          return invoiceRefs.map(({ data }) => data);
+        }
+      });
+
+      if (saved.created) {
+        nextInvoiceNumber += invoiceRefs.length;
+        $('invoice-number').textContent = String(nextInvoiceNumber);
+      }
+      showReceipt({ ...saved.invoices[0], student, items: selected, total });
+    }
+
+    $('sale-status').textContent = '';
+    $('sale-form').reset();
+    selectedGrade = '';
+    activeType = '';
+    bookletSelectionMode = false;
+    $('booklet-tools').classList.add('hidden');
+    $('booklet-price-wrap').classList.add('hidden');
+    selectedOffer = null;
+    selectedItems.clear();
+    $('grade-options').querySelectorAll('button').forEach(button => button.classList.remove('selected'));
+    $('type-options').querySelectorAll('button').forEach(button => button.classList.remove('selected'));
+    $('catalog').innerHTML = '<p class="muted">اختر الفرقة ونوع الاشتراك لعرض الاختيارات.</p>';
+    $('selected-items').replaceChildren();
+    drawSelected();
+    clearSaleAttempt(attempt, sessionStorage);
+  } catch (error) {
+    console.error(error);
+    $('sale-status').textContent = error.message || 'تعذر حفظ الفاتورة.';
+  } finally {
+    saving = false;
+    submit.disabled = false;
+  }
+}
 function updateInstallments(){const t=Number($('installment-total').value)||0,p=Number($('installment-paid').value)||0;$('installment-remaining').value=String(Math.max(0,t-p));}
 export function initMobileSales(profile){currentProfile=profile;if(initialized)return;initialized=true;renderControls();$('booklet-toggle').addEventListener('click',async()=>{if(activeType!=='اشتراك ملازم')return;bookletSelectionMode=!bookletSelectionMode;selectedItems.clear();$('booklet-price').value='';$('booklet-price-wrap').classList.toggle('hidden',!bookletSelectionMode);$('booklet-toggle').textContent=bookletSelectionMode?'العودة لاختيار باقة الملازم':'التبديل لاختيار ملازم فردية بسعر إجمالي';drawSelected();await selectType('اشتراك ملازم',$('type-options').querySelectorAll('button')[1]);});$('booklet-price').addEventListener('input',drawSelected);$('sale-form').addEventListener('submit',saveSale);$('offer-select').addEventListener('change',()=>{selectedOffer=offers.find(x=>x.id===$('offer-select').value)||null;selectedItems.clear();drawSelected();});$('payment').addEventListener('change',()=>{$('installment-fields').classList.toggle('hidden',$('payment').value!=='تقسيط');});$('installment-total').addEventListener('input',updateInstallments);$('installment-paid').addEventListener('input',updateInstallments);$('close-invoice').addEventListener('click',()=>$('invoice-dialog').close());$('download-image').addEventListener('click',downloadReceipt);$('share-invoice').addEventListener('click',downloadReceipt);fetchInvoiceNumber().catch(e=>console.warn('Invoice number unavailable',e));}
 export function clearMobileSales(){currentProfile=null;}
