@@ -7,8 +7,8 @@
   <link rel="icon" type="image/svg+xml" href="favicon.svg">
   <title>LOOK CASHIER | الموبايل</title>
   <link rel="stylesheet" href="mobile.css">
-  <link rel="stylesheet" href="mobile-extra.css">
-  <script type="module" src="mobile.js"></script>
+  <link rel="stylesheet" href="mobile-extra.css?v=feature-toast-compact-v6">
+  <script type="module" src="mobile.js?v=feature-toast-compact-v6"></script>
 </head>
 <body>
   <main class="shell">
@@ -46,5 +46,17 @@
     </section>
   </main>
   <dialog id="invoice-dialog"><div class="dialog-head"><strong>تم حفظ الفاتورة</strong><button id="close-invoice" class="icon-button">×</button></div><div id="invoice-preview" class="receipt"></div><div class="dialog-actions"><button id="download-image" class="primary">تنزيل الفاتورة كصورة</button><button id="share-invoice" class="secondary">مشاركة</button></div></dialog>
+  <aside id="feature-toast" class="feature-toast hidden" role="status" aria-live="polite" aria-label="إعلان ميزة جديدة">
+    <div class="feature-toast-icon" aria-hidden="true">✦</div>
+    <div class="feature-toast-content">
+      <span id="feature-toast-label" class="feature-toast-label">ميزة جديدة في الكاشير</span>
+      <strong id="feature-toast-title">احفظ فاتورتك كصورة باسم الطالب</strong>
+      <p id="feature-toast-copy">بعد البيع، نزّل فاتورة باسم الطالب. والعرض يحفظ فاتورة للكورسات وأخرى للملازم.</p>
+      <div id="feature-toast-prayer" class="feature-toast-prayer" hidden><b>ما تنساش تصلّي على النبي ﷺ</b><span>اللهم بارك لمطوّر التطبيق في وقته ورزقه، واجعل عمله نافعًا ومقبولًا.</span></div>
+      <button id="feature-toast-never" class="feature-toast-never" type="button">عدم إظهار إشعار الميزة مرة أخرى</button>
+    </div>
+    <button id="feature-toast-close" class="feature-toast-close" type="button" aria-label="إغلاق الإشعار">×</button>
+    <span class="feature-toast-timer" aria-hidden="true"></span>
+  </aside>
 </body>
 </html>
